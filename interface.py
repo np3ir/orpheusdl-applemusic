@@ -1,0 +1,326 @@
+"""Apple Music module (ALAC -> FLAC) for OrpheusDL.
+
+Audio comes from gamdl (https://github.com/glomatico/gamdl) driven against a
+local Wrapper-v2 server (https://github.com/glomatico/wrapper-v2), which holds
+the Apple Music session. This module:
+  * reads catalog metadata straight from the Apple Music API with the session
+    tokens the wrapper exports (GET /session/credentials, loopback only);
+  * runs `gamdl rip` for the audio and converts the ALAC .m4a to FLAC with
+    ffmpeg (lossless, bit-exact), so flac_only libraries stay all-FLAC;
+  * leaves naming, tagging, cover and library dedup to the Orpheus core.
+
+Settings (settings.json -> modules.applemusic):
+  wrapper_url  Wrapper-v2 HTTP address (keep it on 127.0.0.1).
+  gamdl_path   gamdl executable (empty = "gamdl" on PATH).
+  wsl_distro   If set and the wrapper is down, start this WSL distro hidden
+               (wrapper runs in Docker inside it) and wait for it.
+  storefront   Catalog storefront, e.g. "us" (empty = the account's own).
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlparse, parse_qs
+
+import requests
+
+from utils.models import *
+from utils.utils import create_temp_filename
+
+
+module_information = ModuleInformation(
+    service_name='Apple Music',
+    module_supported_modes=ModuleModes.download | ModuleModes.covers,
+    session_settings={'wrapper_url': 'http://127.0.0.1:8080', 'gamdl_path': '',
+                      'wsl_distro': '', 'storefront': ''},
+    netlocation_constant='music.apple',
+    url_decoding=ManualEnum.manual,
+    login_behaviour=ManualEnum.manual,
+    test_url='https://music.apple.com/us/song/1624945512',
+)
+
+AMP = 'https://amp-api.music.apple.com/v1'
+ISRC_BATCH = 25          # filter[isrc] accepts a comma list; 25 is the documented page size
+_ALAC_GROUP = re.compile(r'GROUP-ID="audio-alac-stereo-(\d+)-(\d+)"')
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
+class AppleMusicApi:
+    """Apple Music catalog client using the Wrapper-v2 session tokens."""
+
+    def __init__(self, wrapper_url, storefront='', wsl_distro='', error=Exception):
+        self.wrapper_url = (wrapper_url or 'http://127.0.0.1:8080').rstrip('/')
+        self.wsl_distro = wsl_distro
+        self.error = error
+        self.http = requests.Session()
+        self._storefront = storefront
+        self._headers = None
+
+    # ---- wrapper / tokens ------------------------------------------------- #
+    def _wrapper_up(self):
+        try:
+            return self.http.get(f'{self.wrapper_url}/health', timeout=3).json().get('status') == 'ok'
+        except Exception:
+            return False
+
+    def ensure_wrapper(self):
+        """Make sure Wrapper-v2 answers; start the WSL distro (hidden) if configured.
+        WSL stops when no Windows process uses it, so the `sleep infinity` keeps it up."""
+        if self._wrapper_up():
+            return
+        if self.wsl_distro and os.name == 'nt':
+            subprocess.Popen(['wsl.exe', '-d', self.wsl_distro, '--cd', '~', '-e', 'sleep', 'infinity'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+            for _ in range(45):
+                time.sleep(2)
+                if self._wrapper_up():
+                    return
+        raise self.error(f'Apple Music: Wrapper-v2 is not answering at {self.wrapper_url}')
+
+    def headers(self, refresh=False):
+        if self._headers is None or refresh:
+            self.ensure_wrapper()
+            r = self.http.get(f'{self.wrapper_url}/session/credentials', timeout=15)
+            if r.status_code != 200:
+                raise self.error('Apple Music: the wrapper has no authenticated session '
+                                 '(run "gamdl auth" against the wrapper first)')
+            c = r.json()
+            self._headers = {'Authorization': f'Bearer {c["dev_token"]}',
+                             'Media-User-Token': c['music_user_token'],
+                             'Origin': 'https://music.apple.com'}
+        return self._headers
+
+    def get(self, path, params=None):
+        for attempt in (0, 1):
+            r = self.http.get(f'{AMP}{path}', params=params, headers=self.headers(refresh=attempt == 1),
+                              timeout=20)
+            if r.status_code == 401 and attempt == 0:
+                continue  # tokens rotated -> re-read them from the wrapper once
+            if r.status_code == 404:
+                raise self.error(f'Apple Music: status code 404 Resource Not Found ({path})')
+            r.raise_for_status()
+            return r.json()
+
+    @property
+    def storefront(self):
+        if not self._storefront:
+            data = self.get('/me/storefront').get('data') or []
+            self._storefront = data[0]['id'] if data else 'us'
+        return self._storefront
+
+    # ---- catalog ---------------------------------------------------------- #
+    def song(self, song_id):
+        data = self.get(f'/catalog/{self.storefront}/songs/{song_id}',
+                        {'include': 'albums', 'extend': 'extendedAssetUrls'}).get('data') or []
+        if not data:
+            raise self.error(f'Apple Music: status code 404 Resource Not Found (song {song_id})')
+        return data[0]
+
+    def album(self, album_id):
+        data = self.get(f'/catalog/{self.storefront}/albums/{album_id}').get('data') or []
+        if not data:
+            raise self.error(f'Apple Music: status code 404 Resource Not Found (album {album_id})')
+        return data[0]
+
+    def album_songs(self, album_id):
+        """Every song of an album, with extendedAssetUrls (for alac_quality)."""
+        params = {'extend': 'extendedAssetUrls'}
+        data = self.get(f'/catalog/{self.storefront}/albums/{album_id}', params).get('data') or []
+        if not data:
+            raise self.error(f'Apple Music: status code 404 Resource Not Found (album {album_id})')
+        rel = (data[0].get('relationships') or {}).get('tracks') or {}
+        songs = list(rel.get('data') or [])
+        nxt = rel.get('next')
+        while nxt:  # albums over one page (300 tracks)
+            page = self.get(nxt.replace('/v1', '', 1), params)
+            songs += page.get('data') or []
+            nxt = page.get('next')
+        return [s for s in songs if s.get('type') == 'songs']
+
+    def songs_by_isrc(self, isrcs):
+        """{ISRC: [song, ...]} for every ISRC Apple has (several editions possible)."""
+        out = {}
+        isrcs = sorted({i.strip().upper() for i in isrcs if i})
+        for i in range(0, len(isrcs), ISRC_BATCH):
+            chunk = isrcs[i:i + ISRC_BATCH]
+            res = self.get(f'/catalog/{self.storefront}/songs',
+                           {'filter[isrc]': ','.join(chunk), 'extend': 'extendedAssetUrls'})
+            for s in res.get('data') or []:
+                isrc = ((s.get('attributes') or {}).get('isrc') or '').upper()
+                if isrc:
+                    out.setdefault(isrc, []).append(s)
+        return out
+
+    def alac_quality(self, song):
+        """(bit_depth, sample_rate_kHz) of the best ALAC stream, or None if the song
+        has no lossless audio. Read from the public HLS master playlist."""
+        attrs = song.get('attributes') or {}
+        if 'lossless' not in (attrs.get('audioTraits') or []):
+            return None
+        hls = (attrs.get('extendedAssetUrls') or {}).get('enhancedHls')
+        if not hls:
+            return None
+        try:
+            text = self.http.get(hls, timeout=15).text
+        except Exception:
+            return None
+        best = None
+        for sr, bd in _ALAC_GROUP.findall(text):
+            q = (int(bd), int(sr) / 1000.0)
+            if best is None or q > best:
+                best = q
+        return best
+
+
+def _parse_apple_url(link):
+    """(media type, id) for music.apple.com song / album(?i=) / album URLs."""
+    url = urlparse(link)
+    parts = [p for p in url.path.split('/') if p]
+    track = parse_qs(url.query).get('i', [None])[0]
+    kind = next((p for p in parts if p in ('song', 'album', 'playlist', 'artist')), None)
+    last = parts[-1] if parts else ''
+    if track and track.isdigit():
+        return DownloadTypeEnum.track, track
+    if kind == 'song' and last.isdigit():
+        return DownloadTypeEnum.track, last
+    if kind == 'album' and last.isdigit():
+        return DownloadTypeEnum.album, last
+    return None, None
+
+
+class ModuleInterface:
+    def __init__(self, module_controller: ModuleController):
+        s = module_controller.module_settings
+        self.exception = module_controller.module_error
+        self.cover_options = module_controller.orpheus_options.default_cover_options
+        self.gamdl = (s.get('gamdl_path') or '').strip() or 'gamdl'
+        self.session = AppleMusicApi(s.get('wrapper_url'), (s.get('storefront') or '').strip(),
+                                     (s.get('wsl_distro') or '').strip(), self.exception)
+
+    def custom_url_parse(self, link):
+        mtype, mid = _parse_apple_url(link)
+        if not mtype:
+            raise self.exception(f'Apple Music: unsupported URL (songs and albums only): {link}')
+        return MediaIdentification(media_type=mtype, media_id=mid)
+
+    # ---- metadata --------------------------------------------------------- #
+    def _cover_url(self, artwork, size=None):
+        tpl = (artwork or {}).get('url') or ''
+        if not tpl:
+            return ''
+        px = size or getattr(self.cover_options, 'resolution', 1400) or 1400
+        return tpl.replace('{w}', str(px)).replace('{h}', str(px)).replace('{f}', 'jpg')
+
+    def get_track_info(self, track_id: str, quality_tier: QualityEnum, codec_options: CodecOptions,
+                       data={}) -> TrackInfo:
+        song = data.get(track_id) if data else None
+        song = song or self.session.song(track_id)
+        a = song.get('attributes') or {}
+        albums = ((song.get('relationships') or {}).get('albums') or {}).get('data') or []
+        alb = (albums[0].get('attributes') or {}) if albums else {}
+        quality = self.session.alac_quality(song)
+        date = a.get('releaseDate') or alb.get('releaseDate') or ''
+        year = int(date[:4]) if date[:4].isdigit() else 0
+        tags = Tags(
+            album_artist=alb.get('artistName') or a.get('artistName'),
+            composer=a.get('composerName'),
+            track_number=a.get('trackNumber'),
+            total_tracks=alb.get('trackCount'),
+            copyright=alb.get('copyright'),
+            isrc=a.get('isrc'),
+            upc=alb.get('upc'),
+            disc_number=a.get('discNumber'),
+            genres=[g for g in (a.get('genreNames') or []) if g != 'Music'],
+            release_date=date or None,
+            label=alb.get('recordLabel'),
+            track_url=a.get('url'),
+        )
+        return TrackInfo(
+            duration=(a.get('durationInMillis') or 0) // 1000 or None,
+            name=a.get('name') or '',
+            album_id=albums[0]['id'] if albums else '',
+            album=a.get('albumName') or alb.get('name') or '',
+            artists=[a.get('artistName') or ''],
+            tags=tags,
+            # No lossless stream -> report AAC so flac_only libraries skip it cleanly.
+            codec=CodecEnum.FLAC if quality else CodecEnum.AAC,
+            cover_url=self._cover_url(a.get('artwork')),
+            release_year=year,
+            explicit=a.get('contentRating') == 'explicit',
+            bit_depth=quality[0] if quality else None,
+            sample_rate=quality[1] if quality else None,
+            download_extra_kwargs={'song_url': a.get('url') or
+                                   f'https://music.apple.com/{self.session.storefront}/song/{track_id}',
+                                   'hires': quality_tier is not QualityEnum.LOSSLESS},
+            cover_extra_kwargs={'data': {track_id: song}},
+        )
+
+    def get_track_cover(self, track_id: str, cover_options: CoverOptions, data={}) -> CoverInfo:
+        song = (data or {}).get(track_id) or self.session.song(track_id)
+        art = (song.get('attributes') or {}).get('artwork')
+        return CoverInfo(url=self._cover_url(art, cover_options.resolution), file_type=ImageFileTypeEnum.jpg)
+
+    def get_album_info(self, album_id: str, data={}) -> Optional[AlbumInfo]:
+        album = self.session.album(album_id)
+        a = album.get('attributes') or {}
+        tracks = ((album.get('relationships') or {}).get('tracks') or {}).get('data') or []
+        date = a.get('releaseDate') or ''
+        return AlbumInfo(
+            name=a.get('name') or '',
+            artist=a.get('artistName') or '',
+            tracks=[t['id'] for t in tracks if t.get('type') == 'songs'],
+            release_year=date[:4],
+            explicit=a.get('contentRating') == 'explicit',
+            cover_url=self._cover_url(a.get('artwork')),
+            upc=a.get('upc'),
+        )
+
+    def search(self, query_type: DownloadTypeEnum, query: str, track_info: TrackInfo = None, limit: int = 10):
+        if query_type is not DownloadTypeEnum.track:
+            return []
+        isrc = (track_info.tags.isrc if track_info and track_info.tags else '') or ''
+        songs = self.session.songs_by_isrc([isrc]).get(isrc.upper(), []) if isrc else []
+        if not songs:
+            res = self.session.get(f'/catalog/{self.session.storefront}/search',
+                                   {'term': query, 'types': 'songs', 'limit': min(limit, 25)})
+            songs = ((res.get('results') or {}).get('songs') or {}).get('data') or []
+        return [SearchResult(result_id=s['id'], name=(s.get('attributes') or {}).get('name'),
+                             artists=[(s.get('attributes') or {}).get('artistName')],
+                             explicit=(s.get('attributes') or {}).get('contentRating') == 'explicit',
+                             extra_kwargs={'data': {s['id']: s}})
+                for s in songs[:limit]]
+
+    # ---- audio ------------------------------------------------------------ #
+    def get_track_download(self, song_url, hires=True):
+        """Download the ALAC with gamdl into a private temp dir, convert it to FLAC."""
+        self.session.ensure_wrapper()
+        work = tempfile.mkdtemp(prefix='orpheus-apple-')
+        try:
+            cmd = [self.gamdl, '--no-config', 'rip', song_url,
+                   '--auth-mode', 'wrapper', '--wrapper-url', self.session.wrapper_url,
+                   '--song-codec', 'alac' if hires else 'alac-lossless',
+                   '--output-dir', work, '--temp-path', work,
+                   '--no-database', '--no-lyrics-file', '--no-save-cover', '--no-save-playlist',
+                   '--no-progress', '--no-tracebacks', '--no-overwrite']
+            env = dict(os.environ, PYTHONIOENCODING='utf-8')
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               encoding='utf-8', errors='replace', timeout=900, env=env,
+                               creationflags=_NO_WINDOW)
+            m4a = [f for f in glob.glob(os.path.join(work, '**', '*.m4a'), recursive=True)]
+            if p.returncode != 0 or len(m4a) != 1:
+                tail = ' | '.join((p.stdout + p.stderr).strip().splitlines()[-4:])
+                raise self.exception(f'Apple Music: gamdl failed (exit {p.returncode}): {tail}')
+            flac = create_temp_filename() + '.flac'
+            # Lossless ALAC -> FLAC; audio only (the core writes tags and cover itself).
+            c = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', m4a[0],
+                                '-map', '0:a:0', '-map_metadata', '-1', '-c:a', 'flac', flac],
+                               capture_output=True, text=True, timeout=600, creationflags=_NO_WINDOW)
+            if c.returncode != 0 or not os.path.getsize(flac):
+                raise self.exception(f'Apple Music: ffmpeg ALAC->FLAC failed: {c.stderr.strip()[-300:]}')
+            return TrackDownloadInfo(download_type=DownloadEnum.TEMP_FILE_PATH, temp_file_path=flac)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
