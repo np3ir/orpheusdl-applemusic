@@ -126,9 +126,28 @@ class AppleMusicApi:
             raise self.error(f'Apple Music: status code 404 Resource Not Found (album {album_id})')
         return data[0]
 
+    def artist(self, artist_id):
+        data = self.get(f'/catalog/{self.storefront}/artists/{artist_id}').get('data') or []
+        if not data:
+            raise self.error(f'Apple Music: status code 404 Resource Not Found (artist {artist_id})')
+        return data[0]
+
+    def artist_albums(self, artist_id):
+        """Every album of an artist's discography (albums, EPs, singles, compilations,
+        and releases it appears on), each with its credited artists."""
+        path = f'/catalog/{self.storefront}/artists/{artist_id}/albums'
+        params, albums = {'limit': 100, 'include': 'artists'}, []
+        while path:
+            page = self.get(path, params)
+            albums += page.get('data') or []
+            nxt = page.get('next')
+            path = nxt.replace('/v1', '', 1) if nxt else None
+        return [a for a in albums if a.get('type') == 'albums']
+
     def album_songs(self, album_id):
-        """Every song of an album, with extendedAssetUrls (for alac_quality)."""
-        params = {'extend': 'extendedAssetUrls'}
+        """Every song of an album, with extendedAssetUrls (for alac_quality) and each
+        song's artists (relationships.artists, with names)."""
+        params = {'extend': 'extendedAssetUrls', 'include[songs]': 'artists'}
         data = self.get(f'/catalog/{self.storefront}/albums/{album_id}', params).get('data') or []
         if not data:
             raise self.error(f'Apple Music: status code 404 Resource Not Found (album {album_id})')
@@ -177,7 +196,7 @@ class AppleMusicApi:
 
 
 def _parse_apple_url(link):
-    """(media type, id) for music.apple.com song / album(?i=) / album URLs."""
+    """(media type, id) for music.apple.com song / album(?i=) / album / artist URLs."""
     url = urlparse(link)
     parts = [p for p in url.path.split('/') if p]
     track = parse_qs(url.query).get('i', [None])[0]
@@ -189,6 +208,8 @@ def _parse_apple_url(link):
         return DownloadTypeEnum.track, last
     if kind == 'album' and last.isdigit():
         return DownloadTypeEnum.album, last
+    if kind == 'artist' and last.isdigit():
+        return DownloadTypeEnum.artist, last
     return None, None
 
 
@@ -204,7 +225,7 @@ class ModuleInterface:
     def custom_url_parse(self, link):
         mtype, mid = _parse_apple_url(link)
         if not mtype:
-            raise self.exception(f'Apple Music: unsupported URL (songs and albums only): {link}')
+            raise self.exception(f'Apple Music: unsupported URL (songs, albums and artists only): {link}')
         return MediaIdentification(media_type=mtype, media_id=mid)
 
     # ---- metadata --------------------------------------------------------- #
@@ -278,6 +299,11 @@ class ModuleInterface:
             cover_url=self._cover_url(a.get('artwork')),
             upc=a.get('upc'),
         )
+
+    def get_artist_info(self, artist_id: str, get_credited_albums: bool = False, **kwargs) -> ArtistInfo:
+        name = (self.session.artist(artist_id).get('attributes') or {}).get('name') or ''
+        return ArtistInfo(name=name, artist_id=str(artist_id),
+                          albums=[a['id'] for a in self.session.artist_albums(artist_id)])
 
     def search(self, query_type: DownloadTypeEnum, query: str, track_info: TrackInfo = None, limit: int = 10):
         if query_type is not DownloadTypeEnum.track:
