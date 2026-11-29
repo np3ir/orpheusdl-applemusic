@@ -15,6 +15,8 @@ Settings (settings.json -> modules.applemusic):
   wsl_distro   If set and the wrapper is down, start this WSL distro hidden
                (wrapper runs in Docker inside it) and wait for it.
   storefront   Catalog storefront, e.g. "us" (empty = the account's own).
+  download_interval  Minimum seconds between the start of two downloads (default 30),
+               shared by every process on this PC, so the account is not hammered.
 """
 import glob
 import os
@@ -35,7 +37,7 @@ module_information = ModuleInformation(
     service_name='Apple Music',
     module_supported_modes=ModuleModes.download | ModuleModes.covers,
     session_settings={'wrapper_url': 'http://127.0.0.1:8080', 'gamdl_path': '',
-                      'wsl_distro': '', 'storefront': ''},
+                      'wsl_distro': '', 'storefront': '', 'download_interval': 30},
     netlocation_constant='music.apple',
     url_decoding=ManualEnum.manual,
     login_behaviour=ManualEnum.manual,
@@ -47,6 +49,25 @@ GET_BACKOFF = (2, 5, 10)  # seconds between retries of a 5xx / network error
 ISRC_BATCH = 25          # filter[isrc] accepts a comma list; 25 is the documented page size
 _ALAC_GROUP = re.compile(r'GROUP-ID="audio-alac-stereo-(\d+)-(\d+)"')
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# When the last download started; a file so separate abq / tidmon batches share the pace.
+_PACE_FILE = os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-last-download')
+
+
+def _pace(interval):
+    """Wait until `interval` seconds have passed since the last download started."""
+    try:
+        with open(_PACE_FILE, encoding='ascii') as f:
+            last = float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        last = 0.0
+    wait = last + interval - time.time()
+    if 0 < wait <= interval:
+        time.sleep(wait)
+    try:
+        with open(_PACE_FILE, 'w', encoding='ascii') as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
 
 
 class AppleMusicApi:
@@ -86,6 +107,11 @@ class AppleMusicApi:
         if self._headers is None or refresh:
             self.ensure_wrapper()
             r = self.http.get(f'{self.wrapper_url}/session/credentials', timeout=15)
+            if r.status_code == 403:
+                # The wrapper gives up recovering after some internal errors although the
+                # cached session is still valid: restore it once (what `gamdl auth` does).
+                self.http.post(f'{self.wrapper_url}/session/restore', timeout=60)
+                r = self.http.get(f'{self.wrapper_url}/session/credentials', timeout=15)
             if r.status_code != 200:
                 raise self.error('Apple Music: the wrapper has no authenticated session '
                                  '(run "gamdl auth" against the wrapper first)')
@@ -238,6 +264,10 @@ class ModuleInterface:
         self.exception = module_controller.module_error
         self.cover_options = module_controller.orpheus_options.default_cover_options
         self.gamdl = (s.get('gamdl_path') or '').strip() or 'gamdl'
+        try:
+            self.download_interval = max(0.0, float(s.get('download_interval', 30)))
+        except (TypeError, ValueError):
+            self.download_interval = 30.0
         self.session = AppleMusicApi(s.get('wrapper_url'), (s.get('storefront') or '').strip(),
                                      (s.get('wsl_distro') or '').strip(), self.exception)
 
@@ -340,22 +370,33 @@ class ModuleInterface:
                 for s in songs[:limit]]
 
     # ---- audio ------------------------------------------------------------ #
+    def _rip(self, song_url, hires, work):
+        """One gamdl run -> (process, [m4a files])."""
+        cmd = [self.gamdl, '--no-config', 'rip', song_url,
+               '--auth-mode', 'wrapper', '--wrapper-url', self.session.wrapper_url,
+               '--song-codec', 'alac' if hires else 'alac-lossless',
+               '--output-dir', work, '--temp-path', work,
+               '--no-database', '--no-lyrics-file', '--no-save-cover', '--no-save-playlist',
+               '--no-progress', '--no-tracebacks', '--no-overwrite']
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding='utf-8', errors='replace', timeout=900, env=env,
+                           creationflags=_NO_WINDOW)
+        return p, glob.glob(os.path.join(work, '**', '*.m4a'), recursive=True)
+
     def get_track_download(self, song_url, hires=True):
         """Download the ALAC with gamdl into a private temp dir, convert it to FLAC."""
-        self.session.ensure_wrapper()
+        self.session.headers(refresh=True)  # wrapper up + session (restored if needed)
+        _pace(self.download_interval)
         work = tempfile.mkdtemp(prefix='orpheus-apple-')
         try:
-            cmd = [self.gamdl, '--no-config', 'rip', song_url,
-                   '--auth-mode', 'wrapper', '--wrapper-url', self.session.wrapper_url,
-                   '--song-codec', 'alac' if hires else 'alac-lossless',
-                   '--output-dir', work, '--temp-path', work,
-                   '--no-database', '--no-lyrics-file', '--no-save-cover', '--no-save-playlist',
-                   '--no-progress', '--no-tracebacks', '--no-overwrite']
-            env = dict(os.environ, PYTHONIOENCODING='utf-8')
-            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               encoding='utf-8', errors='replace', timeout=900, env=env,
-                               creationflags=_NO_WINDOW)
-            m4a = [f for f in glob.glob(os.path.join(work, '**', '*.m4a'), recursive=True)]
+            p, m4a = self._rip(song_url, hires, work)
+            if p.returncode != 0 or len(m4a) != 1:
+                # The session may have dropped mid-batch: restore it and try once more.
+                shutil.rmtree(work, ignore_errors=True)
+                os.makedirs(work, exist_ok=True)
+                self.session.headers(refresh=True)
+                p, m4a = self._rip(song_url, hires, work)
             if p.returncode != 0 or len(m4a) != 1:
                 tail = ' | '.join((p.stdout + p.stderr).strip().splitlines()[-4:])
                 raise self.exception(f'Apple Music: gamdl failed (exit {p.returncode}): {tail}')
