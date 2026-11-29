@@ -43,6 +43,7 @@ module_information = ModuleInformation(
 )
 
 AMP = 'https://amp-api.music.apple.com/v1'
+GET_BACKOFF = (2, 5, 10)  # seconds between retries of a 5xx / network error
 ISRC_BATCH = 25          # filter[isrc] accepts a comma list; 25 is the documented page size
 _ALAC_GROUP = re.compile(r'GROUP-ID="audio-alac-stereo-(\d+)-(\d+)"')
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -95,11 +96,22 @@ class AppleMusicApi:
         return self._headers
 
     def get(self, path, params=None):
-        for attempt in (0, 1):
-            r = self.http.get(f'{AMP}{path}', params=params, headers=self.headers(refresh=attempt == 1),
-                              timeout=20)
-            if r.status_code == 401 and attempt == 0:
+        refreshed = False
+        for attempt in range(4):
+            try:
+                r = self.http.get(f'{AMP}{path}', params=params,
+                                  headers=self.headers(refresh=refreshed), timeout=20)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 3:
+                    raise
+                time.sleep(GET_BACKOFF[attempt])
+                continue
+            if r.status_code == 401 and not refreshed:
+                refreshed = True
                 continue  # tokens rotated -> re-read them from the wrapper once
+            if r.status_code >= 500 and attempt < 3:
+                time.sleep(GET_BACKOFF[attempt])  # Apple's catalog returns transient 500s
+                continue
             if r.status_code == 404:
                 raise self.error(f'Apple Music: status code 404 Resource Not Found ({path})')
             r.raise_for_status()
@@ -161,13 +173,20 @@ class AppleMusicApi:
         return [s for s in songs if s.get('type') == 'songs']
 
     def songs_by_isrc(self, isrcs):
-        """{ISRC: [song, ...]} for every ISRC Apple has (several editions possible)."""
+        """{ISRC: [song, ...]} for every ISRC Apple has (several editions possible).
+        A batch that still fails after retries is left out and its ISRCs are put in
+        self.isrc_failed, so one bad request does not lose the whole lookup."""
         out = {}
+        self.isrc_failed = set()
         isrcs = sorted({i.strip().upper() for i in isrcs if i})
         for i in range(0, len(isrcs), ISRC_BATCH):
             chunk = isrcs[i:i + ISRC_BATCH]
-            res = self.get(f'/catalog/{self.storefront}/songs',
-                           {'filter[isrc]': ','.join(chunk), 'extend': 'extendedAssetUrls'})
+            try:
+                res = self.get(f'/catalog/{self.storefront}/songs',
+                               {'filter[isrc]': ','.join(chunk), 'extend': 'extendedAssetUrls'})
+            except requests.RequestException:
+                self.isrc_failed.update(chunk)
+                continue
             for s in res.get('data') or []:
                 isrc = ((s.get('attributes') or {}).get('isrc') or '').upper()
                 if isrc:
