@@ -293,7 +293,9 @@ class ModuleInterface:
         albums = ((song.get('relationships') or {}).get('albums') or {}).get('data') or []
         alb = (albums[0].get('attributes') or {}) if albums else {}
         quality = self.session.alac_quality(song)
-        date = a.get('releaseDate') or alb.get('releaseDate') or ''
+        # Album date first: a song's own releaseDate is its original year, which would
+        # split one album into one folder per year when tracks are saved one by one.
+        date = alb.get('releaseDate') or a.get('releaseDate') or ''
         year = int(date[:4]) if date[:4].isdigit() else 0
         tags = Tags(
             album_artist=alb.get('artistName') or a.get('artistName'),
