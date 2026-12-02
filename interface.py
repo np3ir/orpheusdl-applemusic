@@ -53,6 +53,12 @@ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _PACE_FILE = os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-last-download')
 
 
+def _names(item):
+    """Artist names from an included `artists` relationship, main artist first."""
+    rel = ((item.get('relationships') or {}).get('artists') or {}).get('data') or []
+    return [n for n in ((r.get('attributes') or {}).get('name') for r in rel) if n]
+
+
 def _pace(interval):
     """Wait until `interval` seconds have passed since the last download started."""
     try:
@@ -153,7 +159,7 @@ class AppleMusicApi:
     # ---- catalog ---------------------------------------------------------- #
     def song(self, song_id):
         data = self.get(f'/catalog/{self.storefront}/songs/{song_id}',
-                        {'include': 'albums', 'extend': 'extendedAssetUrls'}).get('data') or []
+                        {'include': 'albums,artists', 'extend': 'extendedAssetUrls'}).get('data') or []
         if not data:
             raise self.error(f'Apple Music: status code 404 Resource Not Found (song {song_id})')
         return data[0]
@@ -292,13 +298,18 @@ class ModuleInterface:
         a = song.get('attributes') or {}
         albums = ((song.get('relationships') or {}).get('albums') or {}).get('data') or []
         alb = (albums[0].get('attributes') or {}) if albums else {}
+        # Apple joins every credited artist into one artistName ("A, B & C"); the folder
+        # must use only the album's main artist, like the other services do.
+        song_artists = _names(song) or [a.get('artistName') or '']
+        joined = alb.get('artistName') or a.get('artistName') or ''
+        album_artist = next((n for n in song_artists if n and joined.startswith(n)), None) or joined
         quality = self.session.alac_quality(song)
         # Album date first: a song's own releaseDate is its original year, which would
         # split one album into one folder per year when tracks are saved one by one.
         date = alb.get('releaseDate') or a.get('releaseDate') or ''
         year = int(date[:4]) if date[:4].isdigit() else 0
         tags = Tags(
-            album_artist=alb.get('artistName') or a.get('artistName'),
+            album_artist=album_artist,
             composer=a.get('composerName'),
             track_number=a.get('trackNumber'),
             total_tracks=alb.get('trackCount'),
@@ -316,7 +327,7 @@ class ModuleInterface:
             name=a.get('name') or '',
             album_id=albums[0]['id'] if albums else '',
             album=a.get('albumName') or alb.get('name') or '',
-            artists=[a.get('artistName') or ''],
+            artists=song_artists,
             tags=tags,
             # No lossless stream -> report AAC so flac_only libraries skip it cleanly.
             codec=CodecEnum.FLAC if quality else CodecEnum.AAC,
