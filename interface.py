@@ -1,33 +1,37 @@
 """Apple Music module (ALAC -> FLAC) for OrpheusDL.
 
-Audio comes from gamdl (https://github.com/glomatico/gamdl) driven against a
-local Wrapper-v2 server (https://github.com/glomatico/wrapper-v2), which holds
-the Apple Music session. This module:
-  * reads catalog metadata straight from the Apple Music API with the session
-    tokens the wrapper exports (GET /session/credentials, loopback only);
+Audio comes from gamdl 5 (https://github.com/glomatico/gamdl), installed in the
+same Python environment. gamdl keeps the Apple Account login in its own file
+(`gamdl auth` once, default ~/.gamdl/apple-auth.json); no Wrapper is needed. This module:
+  * reads catalog metadata straight from the Apple Music API with the tokens
+    gamdl's saved login yields (never prompts: no saved login is an error);
   * runs `gamdl rip` for the audio and converts the ALAC .m4a to FLAC with
     ffmpeg (lossless, bit-exact), so flac_only libraries stay all-FLAC;
   * leaves naming, tagging, cover and library dedup to the Orpheus core.
 
+gamdl locks its login file while it runs (a second user fails at once), so every
+use of it here goes through one lock shared by all processes on this PC.
+
 Settings (settings.json -> modules.applemusic):
-  wrapper_url  Wrapper-v2 HTTP address (keep it on 127.0.0.1).
-  gamdl_path   gamdl executable (empty = "gamdl" on PATH).
-  wsl_distro   If set and the wrapper is down, start this WSL distro hidden
-               (wrapper runs in Docker inside it) and wait for it.
+  gamdl_path   gamdl executable (empty = the one next to this Python, else PATH).
+  apple_auth_path  gamdl login file (empty = gamdl's default).
   storefront   Catalog storefront, e.g. "us" (empty = the account's own).
   download_interval  Minimum seconds between the start of two downloads (default 30),
                shared by every process on this PC, so the account is not hammered.
 """
+import asyncio
 import glob
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlparse, parse_qs
 
 import requests
+from filelock import FileLock
 
 from utils.models import *
 from utils.utils import create_temp_filename
@@ -36,8 +40,8 @@ from utils.utils import create_temp_filename
 module_information = ModuleInformation(
     service_name='Apple Music',
     module_supported_modes=ModuleModes.download | ModuleModes.covers,
-    session_settings={'wrapper_url': 'http://127.0.0.1:8080', 'gamdl_path': '',
-                      'wsl_distro': '', 'storefront': '', 'download_interval': 30},
+    session_settings={'gamdl_path': '', 'apple_auth_path': '', 'storefront': '',
+                      'download_interval': 30},
     netlocation_constant='music.apple',
     url_decoding=ManualEnum.manual,
     login_behaviour=ManualEnum.manual,
@@ -51,6 +55,19 @@ _ALAC_GROUP = re.compile(r'GROUP-ID="audio-alac-stereo-(\d+)-(\d+)"')
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # When the last download started; a file so separate abq / tidmon batches share the pace.
 _PACE_FILE = os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-last-download')
+# One gamdl user at a time across processes (gamdl itself fails instead of waiting).
+_GAMDL_LOCK = FileLock(os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-gamdl.lock'),
+                       timeout=1800)
+
+
+async def _saved_login_tokens(auth_path):
+    """(developer token, media user token) from gamdl's saved Apple Account login."""
+    from gamdl.api import AppleMusicApi as GamdlApi
+    api = await GamdlApi.from_apple_auth(auth_path or None)
+    try:
+        return api.credentials.developer_token, api.credentials.media_user_token
+    finally:
+        await api.aclose()
 
 
 def _names(item):
@@ -77,53 +94,30 @@ def _pace(interval):
 
 
 class AppleMusicApi:
-    """Apple Music catalog client using the Wrapper-v2 session tokens."""
+    """Apple Music catalog client using the tokens of gamdl's saved login."""
 
-    def __init__(self, wrapper_url, storefront='', wsl_distro='', error=Exception):
-        self.wrapper_url = (wrapper_url or 'http://127.0.0.1:8080').rstrip('/')
-        self.wsl_distro = wsl_distro
+    def __init__(self, auth_path='', storefront='', error=Exception):
+        self.auth_path = auth_path
         self.error = error
         self.http = requests.Session()
         self._storefront = storefront
         self._headers = None
 
-    # ---- wrapper / tokens ------------------------------------------------- #
-    def _wrapper_up(self):
-        try:
-            return self.http.get(f'{self.wrapper_url}/health', timeout=3).json().get('status') == 'ok'
-        except Exception:
-            return False
-
-    def ensure_wrapper(self):
-        """Make sure Wrapper-v2 answers; start the WSL distro (hidden) if configured.
-        WSL stops when no Windows process uses it, so the `sleep infinity` keeps it up."""
-        if self._wrapper_up():
-            return
-        if self.wsl_distro and os.name == 'nt':
-            subprocess.Popen(['wsl.exe', '-d', self.wsl_distro, '--cd', '~', '-e', 'sleep', 'infinity'],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
-            for _ in range(45):
-                time.sleep(2)
-                if self._wrapper_up():
-                    return
-        raise self.error(f'Apple Music: Wrapper-v2 is not answering at {self.wrapper_url}')
-
+    # ---- tokens ----------------------------------------------------------- #
     def headers(self, refresh=False):
         if self._headers is None or refresh:
-            self.ensure_wrapper()
-            r = self.http.get(f'{self.wrapper_url}/session/credentials', timeout=15)
-            if r.status_code == 403:
-                # The wrapper gives up recovering after some internal errors although the
-                # cached session is still valid: restore it once (what `gamdl auth` does).
-                self.http.post(f'{self.wrapper_url}/session/restore', timeout=60)
-                r = self.http.get(f'{self.wrapper_url}/session/credentials', timeout=15)
-            if r.status_code != 200:
-                raise self.error('Apple Music: the wrapper has no authenticated session '
-                                 '(run "gamdl auth" against the wrapper first)')
-            c = r.json()
-            self._headers = {'Authorization': f'Bearer {c["dev_token"]}',
-                             'Media-User-Token': c['music_user_token'],
+            try:
+                with _GAMDL_LOCK:
+                    dev, mut = asyncio.run(_saved_login_tokens(self.auth_path))
+            except ImportError:
+                raise self.error('Apple Music: gamdl 5 is not installed in this Python environment')
+            except Exception as e:
+                raise self.error(f'Apple Music: no usable Apple Account login ({e}); '
+                                 'run "gamdl auth" first')
+            if not mut:
+                raise self.error('Apple Music: gamdl has no Apple Account login; run "gamdl auth" first')
+            self._headers = {'Authorization': f'Bearer {dev}',
+                             'Media-User-Token': mut,
                              'Origin': 'https://music.apple.com'}
         return self._headers
 
@@ -140,7 +134,7 @@ class AppleMusicApi:
                 continue
             if r.status_code == 401 and not refreshed:
                 refreshed = True
-                continue  # tokens rotated -> re-read them from the wrapper once
+                continue  # tokens expired -> get fresh ones from the saved login once
             if r.status_code >= 500 and attempt < 3:
                 time.sleep(GET_BACKOFF[attempt])  # Apple's catalog returns transient 500s
                 continue
@@ -269,13 +263,16 @@ class ModuleInterface:
         s = module_controller.module_settings
         self.exception = module_controller.module_error
         self.cover_options = module_controller.orpheus_options.default_cover_options
-        self.gamdl = (s.get('gamdl_path') or '').strip() or 'gamdl'
+        beside = os.path.join(os.path.dirname(sys.executable), 'gamdl.exe' if os.name == 'nt' else 'gamdl')
+        self.gamdl = ((s.get('gamdl_path') or '').strip()
+                      or (beside if os.path.isfile(beside) else 'gamdl'))
+        self.auth_path = (s.get('apple_auth_path') or '').strip()
         try:
             self.download_interval = max(0.0, float(s.get('download_interval', 30)))
         except (TypeError, ValueError):
             self.download_interval = 30.0
-        self.session = AppleMusicApi(s.get('wrapper_url'), (s.get('storefront') or '').strip(),
-                                     (s.get('wsl_distro') or '').strip(), self.exception)
+        self.session = AppleMusicApi(self.auth_path, (s.get('storefront') or '').strip(),
+                                     self.exception)
 
     def custom_url_parse(self, link):
         mtype, mid = _parse_apple_url(link)
@@ -386,7 +383,7 @@ class ModuleInterface:
     def _rip(self, song_url, hires, work):
         """One gamdl run -> (process, [m4a files])."""
         cmd = [self.gamdl, '--no-config', 'rip', song_url,
-               '--auth-mode', 'wrapper', '--wrapper-url', self.session.wrapper_url,
+               *(['--apple-auth-path', self.auth_path] if self.auth_path else []),
                '--song-codec', 'alac' if hires else 'alac-lossless',
                '--output-dir', work, '--temp-path', work,
                '--no-database', '--no-lyrics-file', '--no-save-cover', '--no-save-playlist',
@@ -399,17 +396,17 @@ class ModuleInterface:
 
     def get_track_download(self, song_url, hires=True):
         """Download the ALAC with gamdl into a private temp dir, convert it to FLAC."""
-        self.session.headers(refresh=True)  # wrapper up + session (restored if needed)
-        _pace(self.download_interval)
         work = tempfile.mkdtemp(prefix='orpheus-apple-')
         try:
-            p, m4a = self._rip(song_url, hires, work)
-            if p.returncode != 0 or len(m4a) != 1:
-                # The session may have dropped mid-batch: restore it and try once more.
-                shutil.rmtree(work, ignore_errors=True)
-                os.makedirs(work, exist_ok=True)
-                self.session.headers(refresh=True)
+            with _GAMDL_LOCK:
+                _pace(self.download_interval)
                 p, m4a = self._rip(song_url, hires, work)
+                if p.returncode != 0 or len(m4a) != 1:
+                    # Transient Store / network errors happen: try once more.
+                    shutil.rmtree(work, ignore_errors=True)
+                    os.makedirs(work, exist_ok=True)
+                    time.sleep(10)
+                    p, m4a = self._rip(song_url, hires, work)
             if p.returncode != 0 or len(m4a) != 1:
                 tail = ' | '.join((p.stdout + p.stderr).strip().splitlines()[-4:])
                 raise self.exception(f'Apple Music: gamdl failed (exit {p.returncode}): {tail}')
