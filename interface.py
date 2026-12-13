@@ -32,6 +32,7 @@ from urllib.parse import urlparse, parse_qs
 
 import requests
 
+from utils.exceptions import AuthenticationError
 from utils.models import *
 from utils.utils import create_temp_filename
 
@@ -115,9 +116,12 @@ class AppleMusicApi:
         self.http = requests.Session()
         self._storefront = storefront
         self._headers = None
+        self._login_error = None  # a refused login stays refused for the rest of the run
 
     # ---- tokens ----------------------------------------------------------- #
     def headers(self, refresh=False):
+        if self._login_error is not None:
+            raise self._login_error
         if self._headers is None or refresh:
             lock = _gamdl_lock(self.error)
             try:
@@ -126,10 +130,15 @@ class AppleMusicApi:
             except ImportError:
                 raise self.error('Apple Music: gamdl 5 is not installed in this Python environment')
             except Exception as e:
-                raise self.error(f'Apple Music: no usable Apple Account login ({e}); '
-                                 'run "gamdl auth" first')
+                dev, mut, why = None, None, str(e)
+            else:
+                why = 'no saved login'
             if not mut:
-                raise self.error('Apple Music: gamdl has no Apple Account login; run "gamdl auth" first')
+                # An auth error: Orpheus does not retry it, and later tracks fail at once.
+                self._login_error = AuthenticationError(
+                    f'Apple Music: the Apple Account login is not usable ({why}); '
+                    'run "gamdl auth --sign-in-again"')
+                raise self._login_error
             self._headers = {'Authorization': f'Bearer {dev}',
                              'Media-User-Token': mut,
                              'Origin': 'https://music.apple.com'}
