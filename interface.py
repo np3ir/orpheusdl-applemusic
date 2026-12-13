@@ -31,7 +31,6 @@ import time
 from urllib.parse import urlparse, parse_qs
 
 import requests
-from filelock import FileLock
 
 from utils.models import *
 from utils.utils import create_temp_filename
@@ -56,8 +55,22 @@ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # When the last download started; a file so separate abq / tidmon batches share the pace.
 _PACE_FILE = os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-last-download')
 # One gamdl user at a time across processes (gamdl itself fails instead of waiting).
-_GAMDL_LOCK = FileLock(os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-gamdl.lock'),
-                       timeout=1800)
+_LOCK_PATH = os.path.join(tempfile.gettempdir(), 'orpheus-applemusic-gamdl.lock')
+_lock = None
+
+
+def _gamdl_lock(error):
+    """The shared lock (filelock comes with gamdl; imported late so a missing
+    gamdl only breaks Apple Music, not the whole Orpheus start)."""
+    global _lock
+    if _lock is None:
+        try:
+            from filelock import FileLock
+        except ImportError:
+            raise error('Apple Music: gamdl 5 is not installed in this Python environment '
+                        '(pip install -r modules/applemusic/requirements.txt)')
+        _lock = FileLock(_LOCK_PATH, timeout=1800)
+    return _lock
 
 
 async def _saved_login_tokens(auth_path):
@@ -106,8 +119,9 @@ class AppleMusicApi:
     # ---- tokens ----------------------------------------------------------- #
     def headers(self, refresh=False):
         if self._headers is None or refresh:
+            lock = _gamdl_lock(self.error)
             try:
-                with _GAMDL_LOCK:
+                with lock:
                     dev, mut = asyncio.run(_saved_login_tokens(self.auth_path))
             except ImportError:
                 raise self.error('Apple Music: gamdl 5 is not installed in this Python environment')
@@ -398,7 +412,7 @@ class ModuleInterface:
         """Download the ALAC with gamdl into a private temp dir, convert it to FLAC."""
         work = tempfile.mkdtemp(prefix='orpheus-apple-')
         try:
-            with _GAMDL_LOCK:
+            with _gamdl_lock(self.exception):
                 _pace(self.download_interval)
                 p, m4a = self._rip(song_url, hires, work)
                 if p.returncode != 0 or len(m4a) != 1:
