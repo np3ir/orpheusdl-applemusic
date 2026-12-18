@@ -29,8 +29,7 @@ If there is no Apple login, abq logs it once and continues without Apple.
 
 ## Install / update (Windows, from the OrpheusDL folder)
 
-gamdl 5 is not on PyPI yet; `requirements.txt` points at a Windows wheel built
-from gamdl's `5.x` branch and attached to a release of this repository.
+`requirements.txt` installs gamdl 5.0 from PyPI (official release).
 
 ```powershell
 git -C modules\applemusic pull
